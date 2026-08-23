@@ -185,6 +185,13 @@ func (c *Chain) GetAddress() (sdk.AccAddress, error) {
 	return addr, nil
 }
 
+// GetAddressString returns the relayer address as a hex string (Ethereum
+// addresses aren't bech32, so this bypasses the Cosmos SDK encoding
+// core.Chain.GetAddressString() otherwise implies).
+func (c *Chain) GetAddressString() (string, error) {
+	return c.ethereumSigner.Address().Hex(), nil
+}
+
 // Marshaler returns the marshaler
 func (c *Chain) Codec() codec.ProtoCodecMarshaler {
 	return c.codec
