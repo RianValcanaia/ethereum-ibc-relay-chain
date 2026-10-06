@@ -1,3 +1,15 @@
+/*
+Envio de Msgs IBC para uma chain EVM (o Besu, no projeto).
+
+Cada Msg do ibc-go vira uma chamada ao contrato IBCHandler do
+yui-ibc-solidity (createClient, updateClient, connectionOpenInit,
+recvPacket...). Os campos que o contrato recebe como bytes (ClientState,
+Header, provas) vão em protobuf, do jeito que vieram do relayer.
+
+SendMsgs monta as transações (uma por Msg ou várias juntas via Multicall3, se
+configurado), estima o gas, envia e espera o recibo. Se a transação reverter,
+tenta extrair o motivo do erro para o log.
+*/
 package ethereum
 
 import (
@@ -31,7 +43,10 @@ import (
 	"github.com/datachainlab/ethereum-ibc-relay-chain/pkg/contract/multicall3"
 )
 
-// SendMsgs sends msgs to the chain
+// SendMsgs envia as Msgs em ordem. Se a connection já está aberta, o
+// updateClient pode pular a gravação dos commitments
+// (skipUpdateClientCommitment). Cada transação é enviada e o recibo esperado
+// antes da próxima; revert vira erro.
 func (c *Chain) SendMsgs(ctx context.Context, msgs []sdk.Msg) ([]core.MsgID, error) {
 	// if src's connection is OPEN, dst's connection is OPEN or TRYOPEN, so we can skip to update client commitments
 	skipUpdateClientCommitment, err := c.confirmConnectionOpened(ctx)
@@ -125,6 +140,8 @@ func (c *Chain) SendMsgs(ctx context.Context, msgs []sdk.Msg) ([]core.MsgID, err
 	return msgIDs, nil
 }
 
+// GetMsgResult espera o recibo da transação da Msg e monta o resultado, com o
+// motivo do revert se ela falhou.
 func (c *Chain) GetMsgResult(ctx context.Context, id core.MsgID) (core.MsgResult, error) {
 	logger := c.GetChainLogger()
 
@@ -154,6 +171,8 @@ func (c *Chain) GetMsgResult(ctx context.Context, id core.MsgID) (core.MsgResult
 	return c.makeMsgResultFromReceipt(&receipt.Receipt, revertReason)
 }
 
+// TxCreateClient chama IBCHandler.createClient com o ClientState e o
+// ConsensusState em protobuf; o client type vem do próprio ClientState.
 func (c *Chain) TxCreateClient(opts *bind.TransactOpts, msg *clienttypes.MsgCreateClient) (*gethtypes.Transaction, error) {
 	var clientState exported.ClientState
 	if err := c.codec.UnpackAny(msg.ClientState, &clientState); err != nil {
@@ -174,6 +193,10 @@ func (c *Chain) TxCreateClient(opts *bind.TransactOpts, msg *clienttypes.MsgCrea
 	})
 }
 
+// TxUpdateClient chama IBCHandler.updateClient com o Header em protobuf. Com a
+// connection aberta e allow_lc_functions configurado, chama direto a função do
+// light client indicada pelo routeUpdateClient (ADR-001 do yui-ibc-solidity),
+// sem gravar commitments.
 func (c *Chain) TxUpdateClient(opts *bind.TransactOpts, msg *clienttypes.MsgUpdateClient, skipUpdateClientCommitment bool) (*gethtypes.Transaction, error) {
 	clientMessageBytes, err := proto.Marshal(msg.ClientMessage)
 	if err != nil {
@@ -203,6 +226,8 @@ func (c *Chain) TxUpdateClient(opts *bind.TransactOpts, msg *clienttypes.MsgUpda
 	return c.ibcHandler.UpdateClient(opts, m)
 }
 
+// TxConnectionOpenInit converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama connectionOpenInit.
 func (c *Chain) TxConnectionOpenInit(opts *bind.TransactOpts, msg *conntypes.MsgConnectionOpenInit) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ConnectionOpenInit(opts, ibchandler.IIBCConnectionMsgConnectionOpenInit{
 		ClientId: msg.ClientId,
@@ -215,6 +240,8 @@ func (c *Chain) TxConnectionOpenInit(opts *bind.TransactOpts, msg *conntypes.Msg
 	})
 }
 
+// TxConnectionOpenTry converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama connectionOpenTry.
 func (c *Chain) TxConnectionOpenTry(opts *bind.TransactOpts, msg *conntypes.MsgConnectionOpenTry) (*gethtypes.Transaction, error) {
 	clientStateBytes, err := proto.Marshal(msg.ClientState)
 	if err != nil {
@@ -243,6 +270,8 @@ func (c *Chain) TxConnectionOpenTry(opts *bind.TransactOpts, msg *conntypes.MsgC
 	})
 }
 
+// TxConnectionOpenAck converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama connectionOpenAck.
 func (c *Chain) TxConnectionOpenAck(opts *bind.TransactOpts, msg *conntypes.MsgConnectionOpenAck) (*gethtypes.Transaction, error) {
 	clientStateBytes, err := proto.Marshal(msg.ClientState)
 	if err != nil {
@@ -265,6 +294,8 @@ func (c *Chain) TxConnectionOpenAck(opts *bind.TransactOpts, msg *conntypes.MsgC
 	})
 }
 
+// TxConnectionOpenConfirm converte a Msg para o formato do IBCHandler (provas
+// e estados em bytes) e chama connectionOpenConfirm.
 func (c *Chain) TxConnectionOpenConfirm(opts *bind.TransactOpts, msg *conntypes.MsgConnectionOpenConfirm) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ConnectionOpenConfirm(opts, ibchandler.IIBCConnectionMsgConnectionOpenConfirm{
 		ConnectionId: msg.ConnectionId,
@@ -273,6 +304,8 @@ func (c *Chain) TxConnectionOpenConfirm(opts *bind.TransactOpts, msg *conntypes.
 	})
 }
 
+// TxChannelOpenInit converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama channelOpenInit.
 func (c *Chain) TxChannelOpenInit(opts *bind.TransactOpts, msg *chantypes.MsgChannelOpenInit) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelOpenInit(opts, ibchandler.IIBCChannelHandshakeMsgChannelOpenInit{
 		PortId: msg.PortId,
@@ -286,6 +319,8 @@ func (c *Chain) TxChannelOpenInit(opts *bind.TransactOpts, msg *chantypes.MsgCha
 	})
 }
 
+// TxChannelOpenTry converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama channelOpenTry.
 func (c *Chain) TxChannelOpenTry(opts *bind.TransactOpts, msg *chantypes.MsgChannelOpenTry) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelOpenTry(opts, ibchandler.IIBCChannelHandshakeMsgChannelOpenTry{
 		PortId: msg.PortId,
@@ -302,6 +337,8 @@ func (c *Chain) TxChannelOpenTry(opts *bind.TransactOpts, msg *chantypes.MsgChan
 	})
 }
 
+// TxChannelOpenAck converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama channelOpenAck.
 func (c *Chain) TxChannelOpenAck(opts *bind.TransactOpts, msg *chantypes.MsgChannelOpenAck) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelOpenAck(opts, ibchandler.IIBCChannelHandshakeMsgChannelOpenAck{
 		PortId:                msg.PortId,
@@ -313,6 +350,8 @@ func (c *Chain) TxChannelOpenAck(opts *bind.TransactOpts, msg *chantypes.MsgChan
 	})
 }
 
+// TxChannelOpenConfirm converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama channelOpenConfirm.
 func (c *Chain) TxChannelOpenConfirm(opts *bind.TransactOpts, msg *chantypes.MsgChannelOpenConfirm) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelOpenConfirm(opts, ibchandler.IIBCChannelHandshakeMsgChannelOpenConfirm{
 		PortId:      msg.PortId,
@@ -322,6 +361,8 @@ func (c *Chain) TxChannelOpenConfirm(opts *bind.TransactOpts, msg *chantypes.Msg
 	})
 }
 
+// TxRecvPacket converte a Msg para o formato do IBCHandler (provas e estados
+// em bytes) e chama recvPacket.
 func (c *Chain) TxRecvPacket(opts *bind.TransactOpts, msg *chantypes.MsgRecvPacket) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.RecvPacket(opts, ibchandler.IIBCChannelRecvPacketMsgPacketRecv{
 		Packet: ibchandler.Packet{
@@ -339,6 +380,8 @@ func (c *Chain) TxRecvPacket(opts *bind.TransactOpts, msg *chantypes.MsgRecvPack
 	})
 }
 
+// TxAcknowledgement converte a Msg para o formato do IBCHandler (provas e
+// estados em bytes) e chama acknowledgePacket.
 func (c *Chain) TxAcknowledgement(opts *bind.TransactOpts, msg *chantypes.MsgAcknowledgement) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.AcknowledgePacket(opts, ibchandler.IIBCChannelAcknowledgePacketMsgPacketAcknowledgement{
 		Packet: ibchandler.Packet{
@@ -357,6 +400,8 @@ func (c *Chain) TxAcknowledgement(opts *bind.TransactOpts, msg *chantypes.MsgAck
 	})
 }
 
+// TxTimeout converte a Msg para o formato do IBCHandler (provas e estados em
+// bytes) e chama timeoutPacket.
 func (c *Chain) TxTimeout(opts *bind.TransactOpts, msg *chantypes.MsgTimeout) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.TimeoutPacket(opts, ibchandler.IIBCChannelPacketTimeoutMsgTimeoutPacket{
 		Packet: ibchandler.Packet{
@@ -375,6 +420,8 @@ func (c *Chain) TxTimeout(opts *bind.TransactOpts, msg *chantypes.MsgTimeout) (*
 	})
 }
 
+// TxChannelUpgradeInit é parte do upgrade de channel (não usado no projeto):
+// converte a Msg e chama a função correspondente do IBCHandler.
 func (c *Chain) TxChannelUpgradeInit(opts *bind.TransactOpts, msg *chantypes.MsgChannelUpgradeInit) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelUpgradeInit(opts, ibchandler.IIBCChannelUpgradeBaseMsgChannelUpgradeInit{
 		PortId:                c.pathEnd.PortID,
@@ -383,6 +430,8 @@ func (c *Chain) TxChannelUpgradeInit(opts *bind.TransactOpts, msg *chantypes.Msg
 	})
 }
 
+// TxChannelUpgradeTry é parte do upgrade de channel (não usado no projeto):
+// converte a Msg e chama a função correspondente do IBCHandler.
 func (c *Chain) TxChannelUpgradeTry(opts *bind.TransactOpts, msg *chantypes.MsgChannelUpgradeTry) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelUpgradeTry(opts, ibchandler.IIBCChannelUpgradeBaseMsgChannelUpgradeTry{
 		PortId:                      c.pathEnd.PortID,
@@ -398,6 +447,8 @@ func (c *Chain) TxChannelUpgradeTry(opts *bind.TransactOpts, msg *chantypes.MsgC
 	})
 }
 
+// TxChannelUpgradeAck é parte do upgrade de channel (não usado no projeto):
+// converte a Msg e chama a função correspondente do IBCHandler.
 func (c *Chain) TxChannelUpgradeAck(opts *bind.TransactOpts, msg *chantypes.MsgChannelUpgradeAck) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelUpgradeAck(opts, ibchandler.IIBCChannelUpgradeBaseMsgChannelUpgradeAck{
 		PortId:              c.pathEnd.PortID,
@@ -411,6 +462,8 @@ func (c *Chain) TxChannelUpgradeAck(opts *bind.TransactOpts, msg *chantypes.MsgC
 	})
 }
 
+// TxChannelUpgradeConfirm é parte do upgrade de channel (não usado no
+// projeto): converte a Msg e chama a função correspondente do IBCHandler.
 func (c *Chain) TxChannelUpgradeConfirm(opts *bind.TransactOpts, msg *chantypes.MsgChannelUpgradeConfirm) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelUpgradeConfirm(opts, ibchandler.IIBCChannelUpgradeBaseMsgChannelUpgradeConfirm{
 		PortId:                   c.pathEnd.PortID,
@@ -425,6 +478,8 @@ func (c *Chain) TxChannelUpgradeConfirm(opts *bind.TransactOpts, msg *chantypes.
 	})
 }
 
+// TxChannelUpgradeOpen é parte do upgrade de channel (não usado no projeto):
+// converte a Msg e chama a função correspondente do IBCHandler.
 func (c *Chain) TxChannelUpgradeOpen(opts *bind.TransactOpts, msg *chantypes.MsgChannelUpgradeOpen) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.ChannelUpgradeOpen(opts, ibchandler.IIBCChannelUpgradeBaseMsgChannelUpgradeOpen{
 		PortId:                      c.pathEnd.PortID,
@@ -436,6 +491,8 @@ func (c *Chain) TxChannelUpgradeOpen(opts *bind.TransactOpts, msg *chantypes.Msg
 	})
 }
 
+// TxChannelUpgradeCancel é parte do upgrade de channel (não usado no projeto):
+// converte a Msg e chama a função correspondente do IBCHandler.
 func (c *Chain) TxChannelUpgradeCancel(opts *bind.TransactOpts, msg *chantypes.MsgChannelUpgradeCancel) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.CancelChannelUpgrade(opts, ibchandler.IIBCChannelUpgradeBaseMsgCancelChannelUpgrade{
 		PortId:            c.pathEnd.PortID,
@@ -446,6 +503,8 @@ func (c *Chain) TxChannelUpgradeCancel(opts *bind.TransactOpts, msg *chantypes.M
 	})
 }
 
+// TxChannelUpgradeTimeout é parte do upgrade de channel (não usado no
+// projeto): converte a Msg e chama a função correspondente do IBCHandler.
 func (c *Chain) TxChannelUpgradeTimeout(opts *bind.TransactOpts, msg *chantypes.MsgChannelUpgradeTimeout) (*gethtypes.Transaction, error) {
 	return c.ibcHandler.TimeoutChannelUpgrade(opts, ibchandler.IIBCChannelUpgradeBaseMsgTimeoutChannelUpgrade{
 		PortId:              c.pathEnd.PortID,
@@ -456,6 +515,7 @@ func (c *Chain) TxChannelUpgradeTimeout(opts *bind.TransactOpts, msg *chantypes.
 	})
 }
 
+// BuildMessageTx escolhe, pelo tipo da Msg, qual função Tx* monta a transação.
 func (c *Chain) BuildMessageTx(opts *bind.TransactOpts, msg sdk.Msg, skipUpdateClientCommitment bool) (*gethtypes.Transaction, error) {
 	logger := c.GetChainLogger()
 	var (
@@ -512,6 +572,9 @@ func (c *Chain) BuildMessageTx(opts *bind.TransactOpts, msg sdk.Msg, skipUpdateC
 	return tx, err
 }
 
+// getRevertReasonFromReceipt descobre por que uma transação reverteu: usa o
+// revert reason do recibo ou, se habilitado, o debug_traceTransaction, e
+// traduz o erro pelos ABIs conhecidos.
 func (c *Chain) getRevertReasonFromReceipt(ctx context.Context, receipt *client.Receipt) (string, []byte, error) {
 	var errorData []byte
 	if receipt.HasRevertReason() {
@@ -535,6 +598,8 @@ func (c *Chain) getRevertReasonFromReceipt(ctx context.Context, receipt *client.
 	return revertReason, errorData, nil
 }
 
+// getRevertReasonFromRpcError extrai e traduz o erro de revert que vem dentro
+// de um erro RPC (ex.: do eth_estimateGas).
 func (c *Chain) getRevertReasonFromRpcError(err error) (string, []byte, error) {
 	if de, ok := err.(rpc.DataError); !ok {
 		return fmt.Sprintf("not an rpc error: errorType=%T: msg=%s", err, err.Error()), nil, nil
@@ -552,6 +617,8 @@ func (c *Chain) getRevertReasonFromRpcError(err error) (string, []byte, error) {
 	}
 }
 
+// parseRpcError é a versão que nunca falha: devolve o motivo (ou a descrição
+// da falha) e os dados crus em hex.
 func (c *Chain) parseRpcError(err error) (string, string) {
 	revertReason, rawErrorData, err := c.getRevertReasonFromRpcError(err)
 	if err != nil {
@@ -561,6 +628,9 @@ func (c *Chain) parseRpcError(err error) (string, string) {
 	return revertReason, hex.EncodeToString(rawErrorData)
 }
 
+// estimateGas estima o gas da transação (eth_estimateGas), multiplica pela
+// gas_estimate_rate da config e limita ao max_gas_limit (ou dá erro, se
+// doRound for false).
 func estimateGas(
 	ctx context.Context,
 	c *Chain,
@@ -616,6 +686,7 @@ type CallIter struct {
 	msgTypeNames []string
 }
 
+// NewCallIter cria o iterador que percorre as Msgs montando as transações.
 func NewCallIter(msgs []sdk.Msg, skipUpdateClientCommitment bool) CallIter {
 	msgTypeNames := make([]string, 0, len(msgs))
 	for i := 0; i < len(msgs); i++ {
@@ -630,19 +701,29 @@ func NewCallIter(msgs []sdk.Msg, skipUpdateClientCommitment bool) CallIter {
 		msgTypeNames:               msgTypeNames,
 	}
 }
+
+// Cursor devolve a posição da próxima Msg a enviar.
 func (iter *CallIter) Cursor() int {
 	return iter.cursor
 }
+
+// Current devolve a Msg da posição atual.
 func (iter *CallIter) Current() sdk.Msg {
 	return iter.msgs[iter.cursor]
 }
+
+// End devolve true quando todas as Msgs já foram enviadas.
 func (iter *CallIter) End() bool {
 	return len(iter.msgs) <= iter.cursor
 }
+
+// Next avança n Msgs.
 func (iter *CallIter) Next(n int) {
 	iter.cursor = min(len(iter.msgs), iter.cursor+n)
 }
 
+// updateLoggerMessageInfo acrescenta ao log quais Msgs (posição, quantidade e
+// tipos) vão na transação.
 func (iter *CallIter) updateLoggerMessageInfo(logger *log.RelayLogger, from int, count int) *log.RelayLogger {
 	if from < 0 || count < 0 || len(iter.msgs) <= from || len(iter.msgs) < from+count {
 		panic(fmt.Errorf("out of index: len(msgs)=%d, from=%d, count=%d", len(iter.msgs), from, count))
@@ -662,6 +743,8 @@ type CallIterBuildResult struct {
 	count int
 }
 
+// BuildTx monta a próxima transação: com Multicall3 configurado e mais de uma
+// Msg, junta várias numa só; senão, uma por Msg.
 func (iter *CallIter) BuildTx(ctx context.Context, c *Chain) (*CallIterBuildResult, error) {
 	if c.multicall3 == nil || len(iter.msgs) == 1 {
 		return iter.buildSingleTx(ctx, c)
@@ -670,6 +753,8 @@ func (iter *CallIter) BuildTx(ctx context.Context, c *Chain) (*CallIterBuildResu
 	}
 }
 
+// buildSingleTx monta a transação de uma Msg: primeiro uma versão sem
+// assinatura para estimar o gas, depois a definitiva.
 func (iter *CallIter) buildSingleTx(ctx context.Context, c *Chain) (*CallIterBuildResult, error) {
 	if iter.End() {
 		return nil, nil
@@ -711,6 +796,9 @@ func (iter *CallIter) buildSingleTx(ctx context.Context, c *Chain) (*CallIterBui
 	return &CallIterBuildResult{tx, 1}, nil
 }
 
+// buildMultiTx junta o máximo de Msgs seguidas numa chamada
+// Multicall3.aggregate que ainda caiba no tamanho máximo e passe na estimativa
+// de gas.
 func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuildResult, error) {
 	if iter.End() {
 		return nil, nil
@@ -809,6 +897,8 @@ func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuil
 	return &CallIterBuildResult{tx, count}, nil
 }
 
+// findItems acha o maior n (até size) para o qual f(n) não dá erro: tenta size
+// direto e, se falhar, faz busca binária.
 func findItems(
 	size int,
 	f func(int) error,
