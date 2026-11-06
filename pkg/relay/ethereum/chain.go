@@ -472,7 +472,7 @@ func (c *Chain) QueryUnfinalizedRelayAcknowledgements(ctx core.QueryContext, cou
 		logger.InfoContext(ctx.Context(), "`recv` checkpoint is greater than target height", "checkpoint", checkpoint, "height", ctx.Height().GetRevisionHeight())
 		return core.PacketInfoList{}, nil
 	}
-	packets, err := c.findReceivedPackets(ctx, checkpoint)
+	packets, semAck, err := c.findReceivedPackets(ctx, checkpoint)
 	if err != nil {
 		logger.ErrorContext(ctx.Context(), "failed to find received packets", err)
 		return nil, err
@@ -496,6 +496,10 @@ func (c *Chain) QueryUnfinalizedRelayAcknowledgements(ctx core.QueryContext, cou
 		checkpoint = ctx.Height().GetRevisionHeight() + 1
 	} else {
 		checkpoint = packets[0].EventHeight.GetRevisionHeight()
+	}
+	// pacote recebido com ack adiado: volta a procurar a partir dele
+	if semAck != 0 && semAck < checkpoint {
+		checkpoint = semAck
 	}
 	if err := c.saveCheckpoint(checkpoint, recvCheckpoint); err != nil {
 		logger.ErrorContext(ctx.Context(), "failed to save checkpoint", err)

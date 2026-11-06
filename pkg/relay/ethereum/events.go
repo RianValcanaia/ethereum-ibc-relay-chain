@@ -109,30 +109,36 @@ func (chain *Chain) findSentPackets(ctx core.QueryContext, fromHeight uint64) (c
 	return packets, nil
 }
 
-func (chain *Chain) findReceivedPackets(ctx core.QueryContext, fromHeight uint64) (core.PacketInfoList, error) {
+// findReceivedPackets devolve os pacotes recebidos que ja tem ack escrito e a
+// altura do primeiro RecvPacket ainda sem ack (0 se nao houver). Com ack
+// adiado (async), o app escreve o ack numa transacao posterior; o checkpoint
+// nao pode passar dessa altura, senao o ack nunca e encontrado.
+func (chain *Chain) findReceivedPackets(ctx core.QueryContext, fromHeight uint64) (core.PacketInfoList, uint64, error) {
 	logger := chain.GetChannelLogger()
 	now := time.Now()
 
 	recvPacketEvents, err := chain.findRecvPacketEvents(ctx, fromHeight)
 	if err != nil {
 		logger.ErrorContext(ctx.Context(), "failed to find recv packet events", err)
-		return nil, err
+		return nil, 0, err
 	} else if len(recvPacketEvents) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 
 	writeAckEvents, err := chain.findWriteAckEvents(ctx, recvPacketEvents[0].Raw.BlockNumber)
 	if err != nil {
 		logger.ErrorContext(ctx.Context(), "failed to find write ack events", err)
-		return nil, err
+		return nil, 0, err
 	} else if len(writeAckEvents) == 0 {
-		return nil, nil
+		return nil, recvPacketEvents[0].Raw.BlockNumber, nil
 	}
 
 	defer logger.TimeTrackContext(ctx.Context(), now, "findReceivedPackets", "num_recv_packet_events", len(recvPacketEvents), "num_write_ack_events", len(writeAckEvents))
 
 	var packets core.PacketInfoList
+	var semAck uint64
 	for _, rp := range recvPacketEvents {
+		achou := false
 		for _, wa := range writeAckEvents {
 			if rp.Packet.Sequence == wa.Sequence {
 				packets = append(packets, &core.PacketInfo{
@@ -149,12 +155,16 @@ func (chain *Chain) findReceivedPackets(ctx core.QueryContext, fromHeight uint64
 					Acknowledgement: wa.Acknowledgement,
 					EventHeight:     clienttypes.NewHeight(0, rp.Raw.BlockNumber),
 				})
+				achou = true
 				break
 			}
 		}
+		if !achou && semAck == 0 {
+			semAck = rp.Raw.BlockNumber
+		}
 	}
 
-	return packets, nil
+	return packets, semAck, nil
 }
 
 func (chain *Chain) findRecvPacketEvents(ctx core.QueryContext, fromHeight uint64) ([]*ibchandler.IbchandlerRecvPacket, error) {
