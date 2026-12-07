@@ -7,8 +7,8 @@ recvPacket...). Os campos que o contrato recebe como bytes (ClientState,
 Header, provas) vão em protobuf, do jeito que vieram do relayer.
 
 SendMsgs monta as transações (uma por Msg ou várias juntas via Multicall3, se
-configurado), estima o gas, envia e espera o recibo. Se a transação reverter,
-tenta extrair o motivo do erro para o log.
+configurado), estima o gas, envia e espera o recibo, dentro dos limites de
+envio.go. Se a transação reverter, tenta extrair o motivo do erro para o log.
 */
 package ethereum
 
@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	math "math"
+	"math/big"
 	"slices"
 	"sort"
 	"strings"
@@ -45,9 +46,15 @@ import (
 
 // SendMsgs envia as Msgs em ordem. Se a connection já está aberta, o
 // updateClient pode pular a gravação dos commitments
-// (skipUpdateClientCommitment). Cada transação é enviada e o recibo esperado
-// antes da próxima; revert vira erro.
+// (skipUpdateClientCommitment). Quantas Msgs vão por transação e quantas
+// transações ficam sem recibo ao mesmo tempo vêm de lerLimitesDeEnvio; revert
+// vira erro, depois de esperar o que já tinha sido enviado.
 func (c *Chain) SendMsgs(ctx context.Context, msgs []sdk.Msg) ([]core.MsgID, error) {
+	limites, err := lerLimitesDeEnvio()
+	if err != nil {
+		return nil, err
+	}
+
 	// if src's connection is OPEN, dst's connection is OPEN or TRYOPEN, so we can skip to update client commitments
 	skipUpdateClientCommitment, err := c.confirmConnectionOpened(ctx)
 	if err != nil {
@@ -60,17 +67,31 @@ func (c *Chain) SendMsgs(ctx context.Context, msgs []sdk.Msg) ([]core.MsgID, err
 
 	var msgIDs []core.MsgID
 
+	janela := janelaDeEnvio{
+		limite: limites.txEmVoo,
+		confirmar: func(ctx context.Context, p txPendente) error {
+			return c.confirmarTx(ctx, p, msgs)
+		},
+	}
+	// abortar espera as transações já enviadas antes de devolver o erro
+	abortar := func(err error) ([]core.MsgID, error) {
+		_ = janela.esvaziar(ctx) // os erros delas já vão para o log
+		return nil, err
+	}
+
 	iter := NewCallIter(msgs, skipUpdateClientCommitment)
+	iter.pacotesPorTx = limites.pacotesPorTx
 	for !iter.End() {
 		from := iter.Cursor()
 		logger := &log.RelayLogger{Logger: logger.With(logAttrMsgIndexFrom, from)}
 		c.ethereumSigner.SetLogger(logger)
 
+		iter.nonce = janela.proximoNonce()
 		built, err := iter.BuildTx(ctx, c)
 
 		if err != nil {
 			logger.ErrorContext(ctx, "failed to build msg tx", err)
-			return nil, err
+			return abortar(err)
 		} else if built == nil {
 			break
 		} else {
@@ -91,53 +112,67 @@ func (c *Chain) SendMsgs(ctx context.Context, msgs []sdk.Msg) ([]core.MsgID, err
 		err = c.client.SendTransaction(ctx, built.tx)
 		if err != nil {
 			logger.ErrorContext(ctx, "failed to send tx", err)
-			return nil, err
-		}
-
-		receipt, err := c.client.WaitForReceiptAndGet(ctx, built.tx.Hash())
-		if err != nil {
-			logger.ErrorContext(ctx, "failed to get receipt", err)
-			return nil, err
-		} else {
-			logger = &log.RelayLogger{Logger: logger.With(
-				logAttrBlockHash, receipt.BlockHash,
-				logAttrBlockNumber, receipt.BlockNumber.Uint64(),
-				logAttrTxIndex, receipt.TransactionIndex,
-			)}
-		}
-
-		if receipt.Status == gethtypes.ReceiptStatusFailed {
-			if revertReason, rawErrorData, err := c.getRevertReasonFromReceipt(ctx, receipt); err != nil {
-				// Raw error data may be available even if revert reason isn't available.
-				logger = &log.RelayLogger{Logger: logger.With(
-					logAttrRawErrorData, hex.EncodeToString(rawErrorData),
-				)}
-				logger.ErrorContext(ctx, "failed to get revert reason", err)
-			} else {
-				logger = &log.RelayLogger{Logger: logger.With(
-					logAttrRawErrorData, hex.EncodeToString(rawErrorData),
-					logAttrRevertReason, revertReason,
-				)}
-			}
-
-			err := errors.New("tx execution reverted")
-			logger.ErrorContext(ctx, "tx execution reverted", err)
-			return nil, err
-		}
-		logger.InfoContext(ctx, "successfully sent tx")
-		if c.msgEventListener != nil {
-			for i := from; i < iter.Cursor(); i++ {
-				if err := c.msgEventListener.OnSentMsg(ctx, []sdk.Msg{msgs[i]}); err != nil {
-					logger.ErrorContext(ctx, "failed to OnSendMsg call", err, "index", i)
-				}
-			}
+			return abortar(err)
 		}
 		for i := 0; i < built.count; i++ {
 			msgIDs = append(msgIDs, NewMsgID(built.tx.Hash()))
 		}
 		iter.Next(built.count)
+
+		pendente := txPendente{tx: built.tx, from: from, count: built.count, logger: logger}
+		if err := janela.adicionar(ctx, pendente, temMsgForaDePacote(msgs[from:from+built.count])); err != nil {
+			return nil, err
+		}
+	}
+	if err := janela.esvaziar(ctx); err != nil {
+		return nil, err
 	}
 	return msgIDs, nil
+}
+
+// confirmarTx espera o recibo de uma transação enviada e devolve erro se ela
+// não entrou ou reverteu.
+func (c *Chain) confirmarTx(ctx context.Context, p txPendente, msgs []sdk.Msg) error {
+	logger := p.logger
+
+	receipt, err := c.client.WaitForReceiptAndGet(ctx, p.tx.Hash())
+	if err != nil {
+		logger.ErrorContext(ctx, "failed to get receipt", err)
+		return err
+	}
+	logger = &log.RelayLogger{Logger: logger.With(
+		logAttrBlockHash, receipt.BlockHash,
+		logAttrBlockNumber, receipt.BlockNumber.Uint64(),
+		logAttrTxIndex, receipt.TransactionIndex,
+	)}
+
+	if receipt.Status == gethtypes.ReceiptStatusFailed {
+		if revertReason, rawErrorData, err := c.getRevertReasonFromReceipt(ctx, receipt); err != nil {
+			// Raw error data may be available even if revert reason isn't available.
+			logger = &log.RelayLogger{Logger: logger.With(
+				logAttrRawErrorData, hex.EncodeToString(rawErrorData),
+			)}
+			logger.ErrorContext(ctx, "failed to get revert reason", err)
+		} else {
+			logger = &log.RelayLogger{Logger: logger.With(
+				logAttrRawErrorData, hex.EncodeToString(rawErrorData),
+				logAttrRevertReason, revertReason,
+			)}
+		}
+
+		err := errors.New("tx execution reverted")
+		logger.ErrorContext(ctx, "tx execution reverted", err)
+		return err
+	}
+	logger.InfoContext(ctx, "successfully sent tx")
+	if c.msgEventListener != nil {
+		for i := p.from; i < p.from+p.count; i++ {
+			if err := c.msgEventListener.OnSentMsg(ctx, []sdk.Msg{msgs[i]}); err != nil {
+				logger.ErrorContext(ctx, "failed to OnSendMsg call", err, "index", i)
+			}
+		}
+	}
+	return nil
 }
 
 // GetMsgResult espera o recibo da transação da Msg e monta o resultado, com o
@@ -681,6 +716,8 @@ type CallIter struct {
 	msgs                       []sdk.Msg
 	cursor                     int
 	skipUpdateClientCommitment bool
+	pacotesPorTx               int     // 0 = sem limite
+	nonce                      *uint64 // nil = o que a chain informar
 	// for multicall
 	txs          []gethtypes.Transaction
 	msgTypeNames []string
@@ -743,10 +780,24 @@ type CallIterBuildResult struct {
 	count int
 }
 
-// BuildTx monta a próxima transação: com Multicall3 configurado e mais de uma
-// Msg, junta várias numa só; senão, uma por Msg.
+// txOpts monta as opções da próxima transação, com o nonce fixado quando há
+// transações em voo.
+func (iter *CallIter) txOpts(ctx context.Context, c *Chain) (*bind.TransactOpts, error) {
+	opts, err := c.TxOpts(ctx, iter.nonce == nil)
+	if err != nil {
+		return nil, err
+	}
+	if iter.nonce != nil {
+		opts.Nonce = new(big.Int).SetUint64(*iter.nonce)
+	}
+	return opts, nil
+}
+
+// BuildTx monta a próxima transação: com Multicall3 configurado, mais de uma
+// Msg e limite de pacotes diferente de 1, junta várias numa só; senão, uma por
+// Msg.
 func (iter *CallIter) BuildTx(ctx context.Context, c *Chain) (*CallIterBuildResult, error) {
-	if c.multicall3 == nil || len(iter.msgs) == 1 {
+	if c.multicall3 == nil || len(iter.msgs) == 1 || iter.pacotesPorTx == 1 {
 		return iter.buildSingleTx(ctx, c)
 	} else {
 		return iter.buildMultiTx(ctx, c)
@@ -763,7 +814,7 @@ func (iter *CallIter) buildSingleTx(ctx context.Context, c *Chain) (*CallIterBui
 	logger := c.GetChainLogger()
 	logger = iter.updateLoggerMessageInfo(logger, iter.Cursor(), 1)
 
-	opts, err := c.TxOpts(ctx, true)
+	opts, err := iter.txOpts(ctx, c)
 	if err != nil {
 		return nil, err
 	}
@@ -797,8 +848,8 @@ func (iter *CallIter) buildSingleTx(ctx context.Context, c *Chain) (*CallIterBui
 }
 
 // buildMultiTx junta o máximo de Msgs seguidas numa chamada
-// Multicall3.aggregate que ainda caiba no tamanho máximo e passe na estimativa
-// de gas.
+// Multicall3.aggregate que respeite o limite de pacotes, caiba no tamanho
+// máximo e passe na estimativa de gas.
 func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuildResult, error) {
 	if iter.End() {
 		return nil, nil
@@ -807,7 +858,7 @@ func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuil
 
 	logger := c.GetChainLogger()
 
-	opts, err := c.TxOpts(ctx, true)
+	opts, err := iter.txOpts(ctx, c)
 	if err != nil {
 		return nil, err
 	}
@@ -843,7 +894,7 @@ func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuil
 		lastOkGasLimit uint64                      = 0
 	)
 	count, err := findItems(
-		len(iter.msgs)-iter.Cursor(),
+		tamanhoMaximoDoLote(iter.msgs[iter.Cursor():], iter.pacotesPorTx),
 		func(count int) error {
 			from := iter.Cursor()
 			to := from + count
