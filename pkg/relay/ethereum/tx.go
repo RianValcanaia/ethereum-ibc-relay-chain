@@ -119,7 +119,7 @@ func (c *Chain) SendMsgs(ctx context.Context, msgs []sdk.Msg) ([]core.MsgID, err
 		}
 		iter.Next(built.count)
 
-		pendente := txPendente{tx: built.tx, from: from, count: built.count, logger: logger}
+		pendente := txPendente{tx: built.tx, from: from, count: built.count, semEstimativa: built.semEstimativa, logger: logger}
 		if err := janela.adicionar(ctx, pendente, temMsgForaDePacote(msgs[from:from+built.count])); err != nil {
 			return nil, err
 		}
@@ -162,9 +162,20 @@ func (c *Chain) confirmarTx(ctx context.Context, p txPendente, msgs []sdk.Msg) e
 
 		err := errors.New("tx execution reverted")
 		logger.ErrorContext(ctx, "tx execution reverted", err)
+		if p.semEstimativa {
+			// o gas fixo nao serviu (ou uma Msg reverte): os proximos lotes
+			// usam eth_estimateGas, que tambem acha o maior pedaco que nao
+			// reverte, ate um deles entrar; as Msgs deste voltam no proximo
+			// ciclo do relayer
+			logger.WarnContext(ctx, "lote sem estimativa reverteu; proximos lotes com eth_estimateGas")
+			c.forcarEstimativa.Store(true)
+		}
 		return err
 	}
 	logger.InfoContext(ctx, "successfully sent tx")
+	if !p.semEstimativa {
+		c.forcarEstimativa.Store(false)
+	}
 	if c.msgEventListener != nil {
 		for i := p.from; i < p.from+p.count; i++ {
 			if err := c.msgEventListener.OnSentMsg(ctx, []sdk.Msg{msgs[i]}); err != nil {
@@ -778,6 +789,8 @@ func (iter *CallIter) updateLoggerMessageInfo(logger *log.RelayLogger, from int,
 type CallIterBuildResult struct {
 	tx    *gethtypes.Transaction
 	count int
+	// semEstimativa: gas limit fixo (gasPorMsg), sem eth_estimateGas
+	semEstimativa bool
 }
 
 // txOpts monta as opções da próxima transação, com o nonce fixado quando há
@@ -844,7 +857,7 @@ func (iter *CallIter) buildSingleTx(ctx context.Context, c *Chain) (*CallIterBui
 		return nil, err
 	}
 
-	return &CallIterBuildResult{tx, 1}, nil
+	return &CallIterBuildResult{tx: tx, count: 1}, nil
 }
 
 // buildMultiTx junta o máximo de Msgs seguidas numa chamada
@@ -893,6 +906,7 @@ func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuil
 		lastOkCalls    []multicall3.Multicall3Call = nil
 		lastOkGasLimit uint64                      = 0
 	)
+	semEstimativa := c.gasPorMsg > 0 && !c.forcarEstimativa.Load()
 	count, err := findItems(
 		tamanhoMaximoDoLote(iter.msgs[iter.Cursor():], iter.pacotesPorTx),
 		func(count int) error {
@@ -920,6 +934,16 @@ func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuil
 				return fmt.Errorf("tx size exceeds txMaxSize: tx=%v, max=%v", multiTx.Size(), c.txMaxSize)
 			}
 
+			if semEstimativa {
+				txGasLimit := uint64(count) * c.gasPorMsg
+				if 1 < count && txGasLimit > c.Config().MaxGasLimit {
+					return fmt.Errorf("gas por msg x %d msgs passa do max_gas_limit", count)
+				}
+				lastOkGasLimit = min(txGasLimit, c.Config().MaxGasLimit)
+				lastOkCalls = calls
+				return nil
+			}
+
 			txGasLimit, err := estimateGas(ctx, c, multiTx, 1 == count, logger)
 			if err != nil {
 				return err
@@ -945,7 +969,7 @@ func (iter *CallIter) buildMultiTx(ctx context.Context, c *Chain) (*CallIterBuil
 		logger.ErrorContext(ctx, "failed to build multicall tx with real send parameters", err)
 		return nil, err
 	}
-	return &CallIterBuildResult{tx, count}, nil
+	return &CallIterBuildResult{tx: tx, count: count, semEstimativa: semEstimativa}, nil
 }
 
 // findItems acha o maior n (até size) para o qual f(n) não dá erro: tenta size

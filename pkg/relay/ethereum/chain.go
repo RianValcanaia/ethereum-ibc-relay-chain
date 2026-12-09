@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/avast/retry-go"
@@ -49,6 +52,13 @@ type Chain struct {
 
 	txMaxSize uint64
 
+	// gasPorMsg > 0: os lotes do Multicall3 saem com gas limit de gasPorMsg
+	// por Msg, sem eth_estimateGas (que executa o lote inteiro so para
+	// estimar). Se um lote assim reverter, forcarEstimativa liga e os
+	// proximos lotes usam a estimativa ate um deles entrar.
+	gasPorMsg        uint64
+	forcarEstimativa atomic.Bool
+
 	ethereumSigner EthereumSigner
 
 	errorRepository ErrorRepository
@@ -66,9 +76,15 @@ func NewChain(ctx context.Context, config ChainConfig) (*Chain, error) {
 	id := big.NewInt(int64(config.EthChainId))
 	client, err := client.NewETHClient(
 		config.RpcAddr,
+		// recibo consultado a cada average_block_time_msec, ate
+		// max_retry_for_inclusion vezes: com o atraso exponencial padrao do
+		// retry-go o recibo de um bloco de alguns segundos so era visto ate 4 s
+		// depois de entrar
 		client.WithRetryOption(
 			retry.Attempts(uint(config.MaxRetryForInclusion)),
 			retry.Delay(time.Duration(config.AverageBlockTimeMsec)*time.Millisecond),
+			retry.DelayType(retry.FixedDelay),
+			retry.LastErrorOnly(true),
 		),
 	)
 	if err != nil {
@@ -114,6 +130,14 @@ func NewChain(ctx context.Context, config ChainConfig) (*Chain, error) {
 		txMaxSize = 128 * 1024 // go-ethereum/core/txpool/legacypool/legacypool.go
 		logger.InfoContext(ctx, fmt.Sprintf("txMaxSize is zero. set to %v", txMaxSize))
 	}
+	var gasPorMsg uint64
+	if v := os.Getenv("RELAY_ETH_GAS_POR_MSG"); v != "" {
+		gasPorMsg, err = strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("RELAY_ETH_GAS_POR_MSG invalido: %v", err)
+		}
+		logger.InfoContext(ctx, fmt.Sprintf("multicall sem eth_estimateGas: %v de gas por msg", gasPorMsg))
+	}
 
 	return &Chain{
 		config:  config,
@@ -128,6 +152,7 @@ func NewChain(ctx context.Context, config ChainConfig) (*Chain, error) {
 		errorRepository: errorRepository,
 
 		txMaxSize: txMaxSize,
+		gasPorMsg: gasPorMsg,
 
 		allowLCFunctions: alfs,
 	}, nil

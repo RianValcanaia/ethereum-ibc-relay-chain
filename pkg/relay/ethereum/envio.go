@@ -102,10 +102,12 @@ func tamanhoMaximoDoLote(msgs []sdk.Msg, pacotesPorTx int) int {
 // txPendente é uma transação já enviada, com as Msgs que ela leva
 // (msgs[from:from+count]).
 type txPendente struct {
-	tx     *gethtypes.Transaction
-	from   int
-	count  int
-	logger *log.RelayLogger
+	tx    *gethtypes.Transaction
+	from  int
+	count int
+	// semEstimativa: gas limit fixo (gasPorMsg), sem eth_estimateGas
+	semEstimativa bool
+	logger        *log.RelayLogger
 }
 
 // janelaDeEnvio guarda as transações enviadas e ainda sem recibo.
